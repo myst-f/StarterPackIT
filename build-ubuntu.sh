@@ -170,7 +170,8 @@ apt-get install -y firefox
 
 echo "=== [Chroot 2/6] Instalasi seluruh daftar paket sistem & tuning kernel ==="
 grep -vE '^\s*(#|$)' /tmp/packages.txt | xargs apt-get install -y
-apt-get install -y rsync exfatprogs ntfs-3g psmisc e2fsprogs util-linux kmod dmsetup
+apt-get install -y rsync exfatprogs ntfs-3g psmisc e2fsprogs util-linux kmod dmsetup \
+  sudo sassc libglib2.0-dev-bin libxml2-utils
 
 fix_dns
 
@@ -451,7 +452,7 @@ echo "=== [Chroot 4/6] Menerapkan tata letak modern dengan identitas & ikon asli
 mkdir -p /usr/share/themes /usr/share/icons
 
 if [ -d /tmp/downloads/WhiteSur-gtk-theme ]; then
-  (cd /tmp/downloads/WhiteSur-gtk-theme && ./install.sh -d /usr/share/themes -c Dark -c Light -i ubuntu) || echo "Info: menggunakan tema fallback GTK"
+  (cd /tmp/downloads/WhiteSur-gtk-theme && SUDO_USER=root bash ./install.sh -d /usr/share/themes -c Dark -c Light < /dev/null) || echo "Info: menggunakan tema fallback GTK"
   rm -rf /tmp/downloads/WhiteSur-gtk-theme
 fi
 
@@ -469,10 +470,16 @@ fi
 
 chmod -R a+rX /usr/share/themes /usr/share/icons 2>/dev/null || true
 
-if [ -d /usr/share/themes/WhiteSur-Dark ]; then
+if [ -f /usr/share/themes/WhiteSur-Dark/gtk-3.0/gtk.css ]; then
   GTK_THEME_NAME="WhiteSur-Dark"
 else
-  GTK_THEME_NAME="Greybird-dark"
+  rm -rf /usr/share/themes/WhiteSur-Dark /usr/share/themes/WhiteSur-Light
+  echo "Info: WhiteSur tidak lengkap/terpasang, memakai tema fallback"
+  if [ -d /usr/share/themes/Greybird-dark ]; then
+    GTK_THEME_NAME="Greybird-dark"
+  else
+    GTK_THEME_NAME="Adwaita-dark"
+  fi
 fi
 
 if [ -d /usr/share/icons/Papirus-Dark ]; then
