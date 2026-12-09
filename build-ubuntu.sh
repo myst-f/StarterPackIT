@@ -25,6 +25,14 @@ apt-get update
 apt-get install -y curl git ca-certificates debootstrap squashfs-tools xorriso \
   grub-pc-bin grub-efi-amd64-bin mtools dosfstools coreutils
 
+if [ -d "$WORKDIR" ]; then
+  while read -r mp; do
+    [ -n "$mp" ] && umount -lf "$mp" 2>/dev/null || true
+  done < <(findmnt -rn -o TARGET | grep "^$WORKDIR/" | sort -r)
+  if findmnt -rn -o TARGET | grep -q "^$WORKDIR/"; then
+    fail_host "Masih ada mount sisa di $WORKDIR. Reboot server lalu jalankan ulang."
+  fi
+fi
 rm -rf "$WORKDIR"
 mkdir -p "$DL_DIR" "$CHROOT" "$IMAGE/casper" "$IMAGE/boot/grub" "$IMAGE/.disk"
 
@@ -162,6 +170,7 @@ apt-get install -y firefox
 
 echo "=== [Chroot 2/6] Instalasi seluruh daftar paket sistem & tuning kernel ==="
 grep -vE '^\s*(#|$)' /tmp/packages.txt | xargs apt-get install -y
+apt-get install -y rsync exfatprogs ntfs-3g psmisc e2fsprogs util-linux kmod dmsetup
 
 fix_dns
 
@@ -186,6 +195,8 @@ kernel.apparmor_restrict_unprivileged_userns = 0
 vm.swappiness = 100
 vm.vfs_cache_pressure = 50
 fs.inotify.max_user_watches = 524288
+vm.dirty_writeback_centisecs = 200
+vm.dirty_expire_centisecs = 1000
 SYSCTL_EOF
 
 cat << 'SUDO_EOF' > /etc/sudoers.d/90-ti-lite
@@ -218,12 +229,16 @@ else
   ROLE_NAME="USER (Praktikan Standar)"
 fi
 
+PERSIST_DESC=""
+if [ -r /run/ti-lite/persist.state ]; then
+  PERSIST_DESC="$(sed -n 's/^PERSIST_DESC=//p' /run/ti-lite/persist.state | head -n 1)"
+fi
 if [ "${USER:-}" = "guest" ]; then
   STORAGE_MODE="RAM Sementara (Otomatis Reset Saat Restart)"
-elif mountpoint -q "$HOME" 2>/dev/null || grep -q " /mnt/ti-persist " /proc/mounts 2>/dev/null; then
-  STORAGE_MODE="Disk Persisten Aktif (Data Tersimpan)"
-elif grep -q "persistent" /proc/cmdline 2>/dev/null && ! df -T "$HOME" 2>/dev/null | grep -q "tmpfs"; then
-  STORAGE_MODE="Partisi Persisten Aktif (Data Tersimpan)"
+elif mountpoint -q "$HOME" 2>/dev/null; then
+  STORAGE_MODE="Persisten Aktif - ${PERSIST_DESC:-data tersimpan}"
+else
+  STORAGE_MODE="Live Session (tidak persisten, lihat /run/ti-lite/persist.log)"
 fi
 
 KERNEL_VER="$(uname -r)"
@@ -767,6 +782,20 @@ for i in \$(seq 1 20); do
 done
 sleep 1
 
+if [ "\$USER" = "guest" ] && [ -d /usr/share/ti-lite/guest-skel/Desktop ]; then
+  need_heal=0
+  for f in /usr/share/ti-lite/guest-skel/Desktop/*; do
+    [ -e "\$HOME/Desktop/\$(basename "\$f")" ] || need_heal=1
+  done
+  [ -d "\$HOME/.config/plank/dock1/launchers" ] || need_heal=1
+  if [ "\$need_heal" -eq 1 ]; then
+    mkdir -p "\$HOME/Desktop" "\$HOME/.config"
+    cp -an /usr/share/ti-lite/guest-skel/Desktop/. "\$HOME/Desktop/" 2>/dev/null || true
+    cp -an /usr/share/ti-lite/guest-skel/.config/. "\$HOME/.config/" 2>/dev/null || true
+    xfdesktop --reload 2>/dev/null || true
+  fi
+fi
+
 xdg-user-dirs-update 2>/dev/null || true
 
 if [ -d "\$HOME/Latihan-Coding" ]; then
@@ -891,6 +920,12 @@ cat << 'DOC_EOF' > /etc/skel/Desktop/BACA_DULU.txt
    - user  : Password "user"  -> Praktikan standar, tanpa sudo (data TERSIMPAN saat restart)
    - guest : Tanpa password   -> Tamu terbatas di RAM (data OTOMATIS HILANG saat restart)
 
+   Data admin & user disimpan di file "ti-persist.img" pada partisi Ventoy.
+   File ini dibuat OTOMATIS saat boot pertama (default 4 GB, boot pertama
+   sedikit lebih lama - jangan cabut flashdisk). Selalu SHUTDOWN dengan benar
+   sebelum mencabut flashdisk. Untuk mengubah ukuran, buat file teks
+   "ti-persist.conf" berisi SIZE_MB=8192 di partisi Ventoy SEBELUM boot pertama.
+
 2. PINTASAN CEPAT & INFORMASI SISTEM:
    - Buka Terminal       : Ctrl + Alt + T (ketik "ti-info" untuk cek status role & OS)
    - Cari Aplikasi Cepat : Alt + Space
@@ -914,19 +949,19 @@ for grp in sudo adm dialout cdrom plugdev audio video netdev wireshark nopasswdl
   groupadd -f "$grp"
 done
 
-id -u admin >/dev/null 2>&1 || useradd -m -k /etc/skel -s /bin/bash -c "Administrator" admin
+id -u admin >/dev/null 2>&1 || useradd -m -u 1000 -k /etc/skel -s /bin/bash -c "Administrator" admin
 echo "admin:admin" | chpasswd
 usermod -aG sudo,adm,dialout,cdrom,plugdev,audio,video,netdev,wireshark admin
 
-id -u user >/dev/null 2>&1 || useradd -m -k /etc/skel -s /bin/bash -c "Standard User" user
+id -u user >/dev/null 2>&1 || useradd -m -u 1001 -k /etc/skel -s /bin/bash -c "Standard User" user
 echo "user:user" | chpasswd
 usermod -aG plugdev,audio,video,netdev,wireshark user
 
-id -u guest >/dev/null 2>&1 || useradd -m -k /etc/skel -s /bin/bash -c "Guest Session" guest
+id -u guest >/dev/null 2>&1 || useradd -m -u 1002 -k /etc/skel -s /bin/bash -c "Guest Session" guest
 passwd -d guest
 usermod -aG nopasswdlogin,audio,video guest
 
-mkdir -p /var/lib/AccountsService/icons /var/lib/AccountsService/users
+mkdir -p /var/lib/AccountsService/icons /var/lib/AccountsService/users /usr/share/ti-lite/avatars
 python3 - << 'AVATAR_PY_EOF'
 import math
 import struct
@@ -963,11 +998,14 @@ def render_avatar(out_path, top_rgb, bot_rgb):
     with open(out_path, "wb") as fh:
         fh.write(png)
 
-render_avatar("/var/lib/AccountsService/icons/admin", (233, 84, 32), (185, 43, 39))
-render_avatar("/var/lib/AccountsService/icons/user", (37, 99, 235), (14, 165, 233))
-render_avatar("/var/lib/AccountsService/icons/guest", (71, 85, 105), (13, 148, 136))
+render_avatar("/usr/share/ti-lite/avatars/admin.png", (233, 84, 32), (185, 43, 39))
+render_avatar("/usr/share/ti-lite/avatars/user.png", (37, 99, 235), (14, 165, 233))
+render_avatar("/usr/share/ti-lite/avatars/guest.png", (71, 85, 105), (13, 148, 136))
 AVATAR_PY_EOF
-chmod 644 /var/lib/AccountsService/icons/*
+for a in admin user guest; do
+  install -m 644 "/usr/share/ti-lite/avatars/$a.png" "/var/lib/AccountsService/icons/$a"
+done
+chmod 644 /usr/share/ti-lite/avatars/* /var/lib/AccountsService/icons/*
 
 for acct in admin user guest; do
   cp "/var/lib/AccountsService/icons/$acct" "/home/$acct/.face"
@@ -986,6 +1024,12 @@ chmod 700 /home/admin /home/user /home/guest
 chown -R admin:admin /home/admin
 chown -R user:user /home/user
 chown -R guest:guest /home/guest
+
+rm -rf /usr/share/ti-lite/guest-skel
+mkdir -p /usr/share/ti-lite/guest-skel
+cp -a /etc/skel/. /usr/share/ti-lite/guest-skel/
+install -m 644 /usr/share/ti-lite/avatars/guest.png /usr/share/ti-lite/guest-skel/.face
+chmod 755 /usr/share/ti-lite/guest-skel
 
 mkdir -p /etc/polkit-1/rules.d
 cat << 'POLKIT_EOF' > /etc/polkit-1/rules.d/50-ti-lite-roles.rules
@@ -1018,13 +1062,59 @@ POLKIT_EOF
 mkdir -p /usr/local/sbin
 cat << 'GUEST_RST' > /usr/local/sbin/ti-lite-guest-reset.sh
 #!/bin/bash
-if [ "$USER" = "guest" ] && [ -d /home/guest ]; then
-  find /home/guest -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
-  cp -a /etc/skel/. /home/guest/ 2>/dev/null || true
-  [ -f /var/lib/AccountsService/icons/guest ] && cp /var/lib/AccountsService/icons/guest /home/guest/.face 2>/dev/null || true
-  chown -R guest:guest /home/guest 2>/dev/null || true
-  chmod 700 /home/guest 2>/dev/null || true
+# Reset home guest ke kondisi awal TANPA pernah menghilangkan ikon/launcher bawaan.
+# Dipanggil oleh LightDM (session-setup/cleanup, USER=guest) atau manual:
+#   --force    reset paksa (dipakai saat boot)
+#   --avatars  pulihkan avatar akun saja
+TEMPLATE=/usr/share/ti-lite/guest-skel
+AVATARS=/usr/share/ti-lite/avatars
+
+heal_avatars() {
+  mkdir -p /var/lib/AccountsService/icons /var/lib/AccountsService/users
+  for a in admin user guest; do
+    [ -f "$AVATARS/$a.png" ] || continue
+    install -m 644 "$AVATARS/$a.png" "/var/lib/AccountsService/icons/$a" 2>/dev/null || true
+    f="/var/lib/AccountsService/users/$a"
+    if [ ! -f "$f" ] || ! grep -q '^Icon=' "$f" 2>/dev/null; then
+      printf '[User]\nSession=xfce\nXSession=xfce\nIcon=/var/lib/AccountsService/icons/%s\nSystemAccount=false\n' "$a" > "$f"
+      chmod 644 "$f"
+    fi
+  done
+}
+
+case "${1:-}" in
+  --avatars) heal_avatars; exit 0 ;;
+  --force) ;;
+  *) [ "${USER:-}" = "guest" ] || exit 0 ;;
+esac
+
+{ [ -d /home/guest ] && [ -d "$TEMPLATE" ]; } || exit 0
+
+# Satu proses reset pada satu waktu (setup & cleanup tidak boleh saling tabrak)
+mkdir -p /run/ti-lite
+exec 9>/run/ti-lite/guest-reset.lock
+flock -w 30 9 || exit 0
+
+# Jangan menyentuh home bila desktop guest masih berjalan
+# (penyebab ikon & dock hilang saat pindah akun)
+if [ "${1:-}" != "--force" ] && pgrep -u guest -x xfce4-session >/dev/null 2>&1; then
+  exit 0
 fi
+
+# Sinkronkan home dengan template: file buatan guest dihapus,
+# file bawaan (Desktop, dock, panel, avatar) selalu ada kembali.
+restore_home() {
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete --chown=guest:guest "$TEMPLATE"/ /home/guest/
+  else
+    find /home/guest -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    cp -a "$TEMPLATE"/. /home/guest/ && chown -R guest:guest /home/guest
+  fi
+}
+restore_home >/dev/null 2>&1 || restore_home >/dev/null 2>&1 || true
+chown guest:guest /home/guest 2>/dev/null || true
+chmod 700 /home/guest 2>/dev/null || true
+heal_avatars
 exit 0
 GUEST_RST
 chmod 755 /usr/local/sbin/ti-lite-guest-reset.sh
@@ -1057,6 +1147,7 @@ cursor-theme-name=${CURSOR_THEME_NAME}
 font-name=Inter 10
 background=/usr/share/backgrounds/ti-lite-wallpaper.jpg
 hide-user-image=false
+default-user-image=/usr/share/ti-lite/avatars/user.png
 indicators=~host;~spacer;~clock;~spacer;~session;~a11y;~power
 clock-format=%a, %d %b  %H:%M
 position=50%,center 50%,center
@@ -1087,11 +1178,73 @@ done
 
 cat << 'GUARD_SH' > /usr/local/sbin/ti-lite-login-guard.sh
 #!/bin/bash
+# TI-Lite: login guard, guest di RAM & penyimpanan persisten admin/user.
+#   start : dijalankan sebelum LightDM
+#   stop  : dijalankan saat shutdown (setelah LightDM berhenti)
+# Urutan pencarian penyimpanan persisten:
+#   1. partisi berlabel TI_PERSIST (ext4)
+#   2. file ti-persist.img (ext4) di partisi Ventoy -> DIBUAT OTOMATIS pada boot pertama
+#   3. disk virtual kosong di VM (diformat sebagai TI_PERSIST)
+# Semua kegagalan bersifat non-fatal: sistem tetap boot sebagai live biasa.
+ACTION="${1:-start}"
+STATE_DIR=/run/ti-lite
+STATE_FILE="$STATE_DIR/persist.state"
+LOG_FILE="$STATE_DIR/persist.log"
+MNT_PERSIST=/mnt/ti-persist
+MNT_HOST=/mnt/ti-host
+IMG_NAME="ti-persist.img"
+CONF_NAME="ti-persist.conf"
+DEFAULT_SIZE_MB=4096
+MIN_SIZE_MB=256
+PERSIST_USERS="admin user"
+
+mkdir -p "$STATE_DIR" "$MNT_PERSIST" "$MNT_HOST"
+
+log() {
+  printf '[ti-lite] %s\n' "$*"
+  printf '%s %s\n' "$(date +%T)" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+notify() {
+  log "$*"
+  command -v plymouth >/dev/null 2>&1 && plymouth display-message --text="$*" >/dev/null 2>&1
+  return 0
+}
+
+smart_umount() {
+  local m="$1"
+  mountpoint -q "$m" || return 0
+  umount "$m" 2>/dev/null && return 0
+  fuser -km "$m" >/dev/null 2>&1 || true
+  sleep 1
+  umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
+}
+
+# ----------------------------------------------------------------- STOP
+if [ "$ACTION" = "stop" ]; then
+  sync
+  for u in $PERSIST_USERS; do
+    smart_umount "/home/$u"
+  done
+  sync
+  smart_umount "$MNT_PERSIST"
+  sync
+  if mountpoint -q "$MNT_HOST" && grep -q '^HOST_BY_US=1' "$STATE_FILE" 2>/dev/null; then
+    umount "$MNT_HOST" 2>/dev/null || umount -l "$MNT_HOST" 2>/dev/null || true
+  fi
+  sync
+  exit 0
+fi
+
+# ---------------------------------------------------------------- START
+log "TI-Lite login guard: mulai"
+
 rm -f /etc/sudoers.d/casper
 for f in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf; do
   [ -f "$f" ] && sed -i '/^autologin-user/d' "$f"
 done
 
+# Guest: home di RAM (tmpfs), dikembalikan ke template bawaan (ikon tetap ada)
 if id -u guest >/dev/null 2>&1; then
   GUEST_UID=$(id -u guest)
   GUEST_GID=$(id -g guest)
@@ -1099,19 +1252,189 @@ if id -u guest >/dev/null 2>&1; then
   if ! mountpoint -q /home/guest; then
     mount -t tmpfs -o "mode=0700,nosuid,nodev,size=512M,uid=${GUEST_UID},gid=${GUEST_GID}" tmpfs /home/guest 2>/dev/null || true
   fi
-  find /home/guest -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
-  cp -a /etc/skel/. /home/guest/ 2>/dev/null || true
-  [ -f /var/lib/AccountsService/icons/guest ] && cp /var/lib/AccountsService/icons/guest /home/guest/.face 2>/dev/null || true
-  chown -R guest:guest /home/guest 2>/dev/null || true
-  chmod 700 /home/guest 2>/dev/null || true
+  /usr/local/sbin/ti-lite-guest-reset.sh --force || true
 fi
 
-PERSIST_DEV=$(blkid -L TI_PERSIST 2>/dev/null || true)
+udevadm settle --timeout=15 >/dev/null 2>&1 || true
+for mod in loop exfat ntfs3 vfat; do
+  modprobe -q "$mod" 2>/dev/null || true
+done
 
-if [ -z "$PERSIST_DEV" ] && systemd-detect-virt --vm >/dev/null 2>&1; then
+fs_type() { blkid -o value -s TYPE "$1" 2>/dev/null; }
+free_mb() { df -Pm "$1" 2>/dev/null | awk 'NR==2{print $4}'; }
+conf_size() {
+  [ -f "$1" ] || return 0
+  tr -d '\r' < "$1" | sed -n 's/^SIZE_MB=\([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -n 1
+}
+
+HOST_DIR=""
+HOST_FS=""
+HOST_BY_US=0
+IMG_PATH=""
+PERSIST_DESC=""
+
+# Kandidat partisi Ventoy (berurutan dari yang paling pasti)
+ventoy_candidates() {
+  local d name s p disk
+  for d in /sys/block/dm-*; do
+    [ -r "$d/dm/name" ] || continue
+    [ "$(cat "$d/dm/name" 2>/dev/null)" = "ventoy" ] || continue
+    for s in "$d"/slaves/*; do
+      [ -e "$s" ] || continue
+      name=$(basename "$s")
+      if [ -e "/sys/class/block/$name/partition" ]; then
+        echo "/dev/$name"
+      else
+        lsblk -nrpo NAME,TYPE "/dev/$name" 2>/dev/null | awk '$2=="part"{print $1; exit}'
+      fi
+    done
+  done
+  p=$(blkid -L Ventoy 2>/dev/null || true)
+  [ -n "$p" ] && echo "$p"
+  p=$(blkid -L VTOYEFI 2>/dev/null || true)
+  if [ -n "$p" ]; then
+    disk=$(lsblk -no PKNAME "$p" 2>/dev/null | head -n 1)
+    [ -n "$disk" ] && lsblk -nrpo NAME,TYPE "/dev/$disk" 2>/dev/null | awk '$2=="part"{print $1; exit}'
+  fi
+  return 0
+}
+
+host_rw_ok() {
+  touch "$1/.ti_rw_test" 2>/dev/null && rm -f "$1/.ti_rw_test"
+}
+
+mount_host() {
+  local dev="$1" cur
+  HOST_FS=$(fs_type "$dev")
+  case "$HOST_FS" in
+    exfat|ntfs|vfat|ext2|ext3|ext4|xfs|btrfs) ;;
+    *) log "Partisi $dev bertipe '${HOST_FS:-?}' tidak didukung, dilewati."; return 1 ;;
+  esac
+
+  cur=$(findmnt -rn -S "$dev" -o TARGET 2>/dev/null | head -n 1)
+  if [ -n "$cur" ]; then
+    mount -o remount,rw "$cur" 2>/dev/null || true
+    if host_rw_ok "$cur"; then
+      HOST_DIR="$cur"; HOST_BY_US=0
+      return 0
+    fi
+    log "Partisi $dev sudah ter-mount di $cur tetapi tidak bisa ditulis."
+    return 1
+  fi
+
+  case "$HOST_FS" in
+    exfat) mount -t exfat -o rw,noatime,uid=0,gid=0,fmask=0177,dmask=0077 "$dev" "$MNT_HOST" 2>>"$LOG_FILE" ;;
+    vfat)  mount -t vfat -o rw,noatime,uid=0,gid=0,fmask=0177,dmask=0077,flush "$dev" "$MNT_HOST" 2>>"$LOG_FILE" ;;
+    ntfs)  mount -t ntfs3 -o rw,noatime,uid=0,gid=0,fmask=0177,dmask=0077 "$dev" "$MNT_HOST" 2>>"$LOG_FILE" \
+             || mount -t ntfs-3g -o rw,noatime,uid=0,gid=0,fmask=0177,dmask=0077 "$dev" "$MNT_HOST" 2>>"$LOG_FILE" ;;
+    *)     mount -o rw,noatime "$dev" "$MNT_HOST" 2>>"$LOG_FILE" ;;
+  esac || { log "Gagal mount $dev ($HOST_FS)."; return 1; }
+
+  if ! host_rw_ok "$MNT_HOST"; then
+    log "Partisi $dev ter-mount read-only, dilewati."
+    umount "$MNT_HOST" 2>/dev/null || true
+    return 1
+  fi
+  HOST_DIR="$MNT_HOST"; HOST_BY_US=1
+  return 0
+}
+
+unmount_host_if_ours() {
+  [ "$HOST_BY_US" = "1" ] && { sync; umount "$MNT_HOST" 2>/dev/null || true; }
+  HOST_BY_US=0
+  return 0
+}
+
+# Pastikan file ti-persist.img ada; bila belum, buat otomatis (ext4)
+ensure_image() {
+  local dir="$1" img tmp bytes size c free max
+  img="$dir/$IMG_NAME"
+  tmp="$dir/$IMG_NAME.creating"
+  IMG_PATH="$img"
+  rm -f "$tmp" 2>/dev/null || true
+
+  if [ -f "$img" ]; then
+    bytes=$(stat -c %s "$img" 2>/dev/null || echo 0)
+    if [ "${bytes:-0}" -ge 67108864 ]; then
+      return 0
+    fi
+    log "$IMG_NAME terlalu kecil (${bytes} byte), dipindah ke $IMG_NAME.rusak"
+    mv -f "$img" "$img.rusak" 2>/dev/null || return 1
+  fi
+
+  size=$DEFAULT_SIZE_MB
+  c=$(conf_size "$dir/$CONF_NAME")
+  [ -n "$c" ] && size=$c
+  if [ "$HOST_FS" = "vfat" ] && [ "$size" -gt 4095 ]; then
+    size=4095
+  fi
+  free=$(free_mb "$dir"); free=${free:-0}
+  max=$((free - 1024))
+  [ "$max" -lt "$MIN_SIZE_MB" ] && max=$((free - 128))
+  [ "$size" -gt "$max" ] && size=$max
+  if [ "$size" -lt "$MIN_SIZE_MB" ]; then
+    log "Ruang kosong di Ventoy (${free} MB) tidak cukup untuk membuat $IMG_NAME."
+    return 1
+  fi
+
+  notify "Boot pertama: membuat penyimpanan $IMG_NAME (${size} MB). Mohon tunggu, jangan cabut flashdisk..."
+  if ! truncate -s "${size}M" "$tmp" 2>>"$LOG_FILE"; then
+    log "Gagal membuat file $tmp"; rm -f "$tmp"; return 1
+  fi
+  if ! mkfs.ext4 -F -q -L TI_PERSIST -m 0 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard "$tmp" >>"$LOG_FILE" 2>&1; then
+    log "mkfs.ext4 gagal"; rm -f "$tmp"; return 1
+  fi
+  sync
+  if ! mv -f "$tmp" "$img"; then
+    log "Gagal menamai $IMG_NAME"; rm -f "$tmp"; return 1
+  fi
+  sync
+  log "$IMG_NAME berhasil dibuat (${size} MB)."
+  return 0
+}
+
+# $1 = file image atau block device ext4
+mount_image() {
+  local src="$1" opts="noatime,commit=5"
+  [ -f "$src" ] && opts="loop,$opts"
+  mountpoint -q "$MNT_PERSIST" && return 0
+  mount -t ext4 -o "$opts" "$src" "$MNT_PERSIST" 2>>"$LOG_FILE" && return 0
+  log "Mount $src gagal, mencoba memperbaiki filesystem (e2fsck)..."
+  e2fsck -fy "$src" >>"$LOG_FILE" 2>&1
+  mount -t ext4 -o "$opts" "$src" "$MNT_PERSIST" 2>>"$LOG_FILE"
+}
+
+try_label_partition() {
+  local dev
+  dev=$(blkid -L TI_PERSIST 2>/dev/null | head -n 1)
+  { [ -n "$dev" ] && [ -b "$dev" ]; } || return 1
+  mount_image "$dev" || return 1
+  PERSIST_DESC="partisi TI_PERSIST ($dev)"
+  return 0
+}
+
+try_ventoy() {
+  local dev
+  for dev in $(ventoy_candidates | awk 'NF && !seen[$0]++'); do
+    [ -b "$dev" ] || continue
+    log "Memeriksa partisi Ventoy: $dev"
+    mount_host "$dev" || continue
+    if ensure_image "$HOST_DIR" && mount_image "$IMG_PATH"; then
+      PERSIST_DESC="file $IMG_NAME di partisi Ventoy ($dev)"
+      return 0
+    fi
+    log "Penyimpanan pada $dev gagal disiapkan."
+    unmount_host_if_ours
+  done
+  return 1
+}
+
+try_blank_vm_disk() {
+  local dev_name dev_path part_count disk_bytes
+  systemd-detect-virt --vm >/dev/null 2>&1 || return 1
   for dev_name in $(lsblk -dn -o NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}'); do
     case "$dev_name" in
-      loop*|ram*|zram*|sr*|fd*|mtd*) continue ;;
+      loop*|ram*|zram*|sr*|fd*|mtd*|dm-*) continue ;;
     esac
     dev_path="/dev/$dev_name"
     [ -b "$dev_path" ] || continue
@@ -1122,36 +1445,53 @@ if [ -z "$PERSIST_DEV" ] && systemd-detect-virt --vm >/dev/null 2>&1; then
     if [ -z "$(blkid -p "$dev_path" 2>/dev/null)" ]; then
       disk_bytes=$(lsblk -dbn -o SIZE "$dev_path" 2>/dev/null || echo 0)
       if [ "${disk_bytes:-0}" -ge 1073741824 ]; then
-        if mkfs.ext4 -F -q -L TI_PERSIST "$dev_path" >/dev/null 2>&1; then
-          PERSIST_DEV="$dev_path"
-          break
+        if mkfs.ext4 -F -q -L TI_PERSIST "$dev_path" >/dev/null 2>&1 && mount_image "$dev_path"; then
+          PERSIST_DESC="disk virtual ($dev_path)"
+          return 0
         fi
       fi
     fi
   done
+  return 1
+}
+
+bind_homes() {
+  local u t
+  for u in $PERSIST_USERS; do
+    id -u "$u" >/dev/null 2>&1 || continue
+    t="$MNT_PERSIST/home/$u"
+    mkdir -p "$t"
+    if [ ! -f "$t/.ti_home_ready" ]; then
+      cp -a /etc/skel/. "$t/"
+      [ -f "/var/lib/AccountsService/icons/$u" ] && cp "/var/lib/AccountsService/icons/$u" "$t/.face" 2>/dev/null
+      chown -R "$u:$u" "$t"
+      chmod 700 "$t"
+      touch "$t/.ti_home_ready"
+      chown "$u:$u" "$t/.ti_home_ready"
+    fi
+    mountpoint -q "/home/$u" || mount --bind "$t" "/home/$u"
+    chown "$u:$u" "/home/$u"
+    chmod 700 "/home/$u"
+  done
+}
+
+PERSIST_OK=0
+if mountpoint -q "$MNT_PERSIST"; then
+  PERSIST_OK=1
+  PERSIST_DESC="sudah ter-mount"
+elif try_label_partition || try_ventoy || try_blank_vm_disk; then
+  PERSIST_OK=1
 fi
 
-if [ -n "$PERSIST_DEV" ] && [ -b "$PERSIST_DEV" ]; then
-  mkdir -p /mnt/ti-persist
-  if mountpoint -q /mnt/ti-persist || mount -t ext4 -o noatime "$PERSIST_DEV" /mnt/ti-persist 2>/dev/null; then
-    for u in admin user; do
-      if id -u "$u" >/dev/null 2>&1; then
-        mkdir -p "/mnt/ti-persist/home/$u"
-        if [ ! -f "/mnt/ti-persist/home/$u/.ti_home_ready" ]; then
-          cp -a /etc/skel/. "/mnt/ti-persist/home/$u/"
-          [ -f "/var/lib/AccountsService/icons/$u" ] && cp "/var/lib/AccountsService/icons/$u" "/mnt/ti-persist/home/$u/.face" 2>/dev/null || true
-          touch "/mnt/ti-persist/home/$u/.ti_home_ready"
-          chown -R "$u:$u" "/mnt/ti-persist/home/$u"
-          chmod 700 "/mnt/ti-persist/home/$u"
-        fi
-        if ! mountpoint -q "/home/$u"; then
-          mount --bind "/mnt/ti-persist/home/$u" "/home/$u"
-        fi
-        chown "$u:$u" "/home/$u"
-        chmod 700 "/home/$u"
-      fi
-    done
-  fi
+if [ "$PERSIST_OK" = "1" ]; then
+  bind_homes
+  {
+    echo "PERSIST_DESC=$PERSIST_DESC"
+    echo "HOST_BY_US=$HOST_BY_US"
+  } > "$STATE_FILE"
+  log "Penyimpanan persisten AKTIF: $PERSIST_DESC"
+else
+  log "Penyimpanan persisten TIDAK tersedia (admin/user berjalan sebagai live biasa). Lihat $LOG_FILE"
 fi
 
 chmod 700 /home/admin /home/user /home/guest 2>/dev/null || true
@@ -1161,15 +1501,19 @@ chmod 755 /usr/local/sbin/ti-lite-login-guard.sh
 
 cat << 'GUARD_SVC' > /etc/systemd/system/ti-lite-login-guard.service
 [Unit]
-Description=TI-Lite Manual Login, Guest Reset & Admin/User Persistence
-Before=lightdm.service display-manager.service
-After=local-fs.target systemd-udevd.service
+Description=TI-Lite Manual Login, Guest Reset & Penyimpanan Persisten (ti-persist.img)
+After=local-fs.target systemd-udevd.service systemd-modules-load.service systemd-udev-trigger.service
+Before=lightdm.service display-manager.service systemd-user-sessions.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/ti-lite-login-guard.sh
-ExecStop=/bin/sync
 RemainAfterExit=yes
+TimeoutStartSec=infinity
+TimeoutStopSec=90
+StandardOutput=journal+console
+StandardError=journal+console
+ExecStart=/usr/local/sbin/ti-lite-login-guard.sh start
+ExecStop=/usr/local/sbin/ti-lite-login-guard.sh stop
 
 [Install]
 WantedBy=multi-user.target
@@ -1197,7 +1541,7 @@ apt-get clean
 rm -f /usr/sbin/policy-rc.d
 ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 
-echo "=== Menjalankan Quality Gate (18 Pemeriksaan Sistem) ==="
+echo "=== Menjalankan Quality Gate ==="
 test -f /usr/share/xsessions/xfce.desktop || die_chroot "Sesi xfce.desktop tidak ditemukan."
 test -d /usr/share/icons/Papirus-Dark || die_chroot "Tema ikon Papirus-Dark tidak ditemukan."
 if [ -d /usr/share/icons/WhiteSur ] || [ -d /usr/share/icons/WhiteSur-dark ]; then
@@ -1236,7 +1580,20 @@ test -x /opt/pt/bin/PacketTracer || test -x /opt/pt/squashfs-root/AppRun || test
 }
 test -x /opt/freedownloadmanager/fdm || dpkg -s freedownloadmanager >/dev/null 2>&1 || \
   die_chroot "Free Download Manager tidak ditemukan."
-echo "=== Seluruh 18 pemeriksaan Quality Gate BERHASIL ==="
+bash -n /usr/local/sbin/ti-lite-login-guard.sh || die_chroot "Sintaks ti-lite-login-guard.sh salah."
+bash -n /usr/local/sbin/ti-lite-guest-reset.sh || die_chroot "Sintaks ti-lite-guest-reset.sh salah."
+test -d /usr/share/ti-lite/guest-skel/Desktop || die_chroot "Template guest-skel/Desktop tidak ada."
+test -f /usr/share/ti-lite/guest-skel/.face || die_chroot "Template guest-skel/.face tidak ada."
+for a in admin user guest; do
+  test -s "/usr/share/ti-lite/avatars/$a.png" || die_chroot "Avatar $a tidak ada."
+done
+systemctl is-enabled ti-lite-login-guard.service >/dev/null 2>&1 || die_chroot "Service ti-lite-login-guard tidak aktif."
+test "$(id -u admin)" = "1000" && test "$(id -u user)" = "1001" && test "$(id -u guest)" = "1002" || \
+  die_chroot "UID akun tidak sesuai (harus 1000/1001/1002)."
+for cmd in rsync e2fsck mkfs.ext4 fuser flock truncate blkid findmnt lsblk ntfs-3g modprobe; do
+  command -v "$cmd" >/dev/null || die_chroot "Perkakas penyimpanan '$cmd' tidak ditemukan."
+done
+echo "=== Seluruh pemeriksaan Quality Gate BERHASIL ==="
 
 update-initramfs -u -k all
 rm -rf /tmp/* /var/lib/apt/lists/*
@@ -1265,11 +1622,11 @@ set menu_color_normal=white/black
 set menu_color_highlight=black/light-cyan
 
 menuentry "TI-Lite Ubuntu 24.04 LTS (Live & Persistent)" {
-    linux /casper/vmlinuz boot=casper persistent quiet splash ---
+    linux /casper/vmlinuz boot=casper quiet splash ---
     initrd /casper/initrd
 }
 menuentry "TI-Lite Ubuntu 24.04 LTS - Safe Graphics (nomodeset)" {
-    linux /casper/vmlinuz boot=casper persistent nomodeset ---
+    linux /casper/vmlinuz boot=casper nomodeset ---
     initrd /casper/initrd
 }
 EOF
