@@ -170,7 +170,7 @@ apt-get install -y firefox
 
 echo "=== [Chroot 2/6] Instalasi seluruh daftar paket sistem & tuning kernel ==="
 grep -vE '^\s*(#|$)' /tmp/packages.txt | xargs apt-get install -y
-apt-get install -y rsync exfatprogs ntfs-3g psmisc e2fsprogs util-linux kmod dmsetup
+apt-get install -y rsync exfatprogs ntfs-3g psmisc e2fsprogs util-linux kmod dmsetup ufw
 
 fix_dns
 
@@ -1521,6 +1521,13 @@ GUARD_SVC
 
 echo "=== [Chroot 6/6] Layanan sistem, pembersihan, quality gate & initramfs ==="
 systemctl disable mariadb || true
+
+# Firewall sederhana (ufw): blokir SEMUA koneksi masuk, izinkan SEMUA koneksi keluar.
+# Hanya lewat berkas konfigurasi (tanpa menjalankan 'ufw enable' di chroot agar
+# aturan firewall server build tidak tersentuh). Aturan baru aktif saat ISO dijalankan.
+sed -i 's/^ENABLED=.*/ENABLED=yes/' /etc/ufw/ufw.conf
+sed -i 's/^DEFAULT_INPUT_POLICY=.*/DEFAULT_INPUT_POLICY="DROP"/; s/^DEFAULT_OUTPUT_POLICY=.*/DEFAULT_OUTPUT_POLICY="ACCEPT"/' /etc/default/ufw
+systemctl enable ufw 2>/dev/null || true
 systemctl enable NetworkManager systemd-resolved lightdm zramswap ti-lite-login-guard.service 2>/dev/null || true
 
 mkdir -p /etc/netplan
@@ -1571,7 +1578,7 @@ if id -nG guest | grep -qw "sudo"; then
 fi
 id -nG guest | grep -qw "nopasswdlogin" || die_chroot "guest belum masuk grup nopasswdlogin."
 
-for cmd in xfce4-session plank firefox code packettracer gcc g++ python3 java git mariadb sqlite3 wireshark nmap libreoffice mkfs.ext4 xdg-user-dirs-update lsb_release; do
+for cmd in xfce4-session plank firefox code packettracer gcc g++ python3 java git mariadb sqlite3 wireshark nmap libreoffice mkfs.ext4 xdg-user-dirs-update lsb_release ufw; do
   command -v "$cmd" >/dev/null || die_chroot "Komponen wajib '$cmd' tidak ditemukan."
 done
 test -x /opt/pt/bin/PacketTracer || test -x /opt/pt/squashfs-root/AppRun || test -x /opt/pt/packettracer.AppImage || {
@@ -1593,6 +1600,9 @@ test "$(id -u admin)" = "1000" && test "$(id -u user)" = "1001" && test "$(id -u
 for cmd in rsync e2fsck mkfs.ext4 fuser flock truncate blkid findmnt lsblk ntfs-3g modprobe; do
   command -v "$cmd" >/dev/null || die_chroot "Perkakas penyimpanan '$cmd' tidak ditemukan."
 done
+grep -q '^ENABLED=yes' /etc/ufw/ufw.conf || die_chroot "Firewall ufw belum diaktifkan di konfigurasi."
+grep -q '^DEFAULT_INPUT_POLICY="DROP"' /etc/default/ufw || die_chroot "Kebijakan masuk ufw bukan DROP."
+systemctl is-enabled ufw >/dev/null 2>&1 || die_chroot "Service ufw tidak aktif."
 echo "=== Seluruh pemeriksaan Quality Gate BERHASIL ==="
 
 update-initramfs -u -k all
